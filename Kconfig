@@ -1,0 +1,1 @@
+source "$(ARCS_BASE)/Kconfig"
