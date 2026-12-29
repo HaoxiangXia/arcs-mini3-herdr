@@ -30,6 +30,8 @@ typedef struct {
     uint16_t tps_x10;
     uint16_t frame_idx;
     uint32_t accum_ms;
+    int32_t angle_x10;
+    bool is_logo;
 } slot_anim_t;
 
 static bool s_inited = false;
@@ -75,6 +77,17 @@ static lv_color_t state_color(herdr_state_t st)
     case HERDR_STATE_DONE:    return lv_color_hex(0x22C55E); /* green */
     case HERDR_STATE_IDLE:    return lv_color_hex(0x64748B); /* slate */
     default:                  return lv_color_hex(0x334155);
+    }
+}
+
+static lv_color_t skin_tps_color(pet_skin_t skin)
+{
+    switch (skin) {
+    case PET_SKIN_GEMINI:   return lv_color_hex(0xC084FC); /* purple */
+    case PET_SKIN_DEEPSEEK: return lv_color_hex(0x38BDF8); /* blue */
+    case PET_SKIN_GPT:      return lv_color_hex(0xF8FAFC); /* white */
+    case PET_SKIN_GLM:      return lv_color_hex(0x0F172A); /* black (on light pill) */
+    default:                return lv_color_hex(0x22D3EE);
     }
 }
 
@@ -272,20 +285,23 @@ static void ui_build_screen(void)
 
         lv_obj_t *dot = lv_obj_create(cell);
         lv_obj_set_size(dot, 6, 6);
-        lv_obj_align(dot, LV_ALIGN_BOTTOM_LEFT, 6, -6);
+        lv_obj_align(dot, LV_ALIGN_TOP_LEFT, 6, 6);
         lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
         lv_obj_set_style_border_width(dot, 0, LV_PART_MAIN);
         lv_obj_set_style_bg_color(dot, lv_color_hex(0x64748B), LV_PART_MAIN);
 
         lv_obj_t *name = lv_label_create(cell);
         lv_label_set_long_mode(name, LV_LABEL_LONG_CLIP);
-        lv_obj_set_width(name, 56);
-        lv_obj_align(name, LV_ALIGN_BOTTOM_LEFT, 15, -2);
+        lv_obj_set_width(name, 98);
+        lv_obj_align(name, LV_ALIGN_TOP_LEFT, 15, 2);
         lv_obj_set_style_text_color(name, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
 
         lv_obj_t *stat = lv_label_create(cell);
         lv_obj_align(stat, LV_ALIGN_BOTTOM_RIGHT, -6, -2);
         lv_obj_set_style_text_color(stat, lv_color_hex(0x94A3B8), LV_PART_MAIN);
+        lv_obj_set_style_radius(stat, 3, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(stat, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(stat, LV_OPA_TRANSP, LV_PART_MAIN);
 
         s_slot_box[i] = cell;
         s_slot_img[i] = img;
@@ -326,6 +342,7 @@ static void ui_apply_dividers(int active_count)
 
 static void ui_apply_card_layout(int slot_idx, int rank, int active_count, bool has_stat)
 {
+    (void)has_stat;
     lv_obj_t *cell = s_slot_box[slot_idx];
     lv_obj_t *img = s_slot_img[slot_idx];
     lv_obj_t *name = s_slot_name[slot_idx];
@@ -334,36 +351,36 @@ static void ui_apply_card_layout(int slot_idx, int rank, int active_count, bool 
         lv_obj_set_size(cell, 240, 218);
         lv_obj_set_pos(cell, 0, 22);
         lv_img_set_zoom(img, 460); /* ~1.8x centered close-up */
-        lv_obj_align(img, LV_ALIGN_CENTER, 0, -10);
-        lv_obj_set_width(name, has_stat ? 150 : 206);
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
+        lv_obj_set_width(name, 216);
     } else if (active_count == 2) {
         lv_obj_set_size(cell, 119, 218);
         lv_obj_set_pos(cell, (rank == 0) ? 0 : 121, 22);
         lv_img_set_zoom(img, 294); /* ~1.15x */
-        lv_obj_align(img, LV_ALIGN_CENTER, 0, -10);
-        lv_obj_set_width(name, has_stat ? 56 : 96);
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
+        lv_obj_set_width(name, 98);
     } else if (active_count == 3) {
         if (rank == 0) {
             lv_obj_set_size(cell, 119, 108);
             lv_obj_set_pos(cell, 0, 22);
-            lv_obj_set_width(name, has_stat ? 56 : 96);
+            lv_obj_set_width(name, 98);
         } else if (rank == 1) {
             lv_obj_set_size(cell, 119, 108);
             lv_obj_set_pos(cell, 121, 22);
-            lv_obj_set_width(name, has_stat ? 56 : 96);
+            lv_obj_set_width(name, 98);
         } else {
             lv_obj_set_size(cell, 240, 108);
             lv_obj_set_pos(cell, 0, 132);
-            lv_obj_set_width(name, has_stat ? 150 : 206);
+            lv_obj_set_width(name, 216);
         }
         lv_img_set_zoom(img, 256);
-        lv_obj_align(img, LV_ALIGN_TOP_MID, 0, 2);
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
     } else {
         lv_obj_set_size(cell, 119, 108);
         lv_obj_set_pos(cell, s_slot_x[rank], s_slot_y[rank]);
         lv_img_set_zoom(img, 256);
-        lv_obj_align(img, LV_ALIGN_TOP_MID, 0, 2);
-        lv_obj_set_width(name, has_stat ? 56 : 96);
+        lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
+        lv_obj_set_width(name, 98);
     }
 }
 
@@ -439,7 +456,6 @@ static void ui_apply_updates(void)
 
         bool has_stat = (snap[i].tps_x10 > 0U) || (snap[i].state == HERDR_STATE_BLOCKED);
         lv_obj_clear_flag(s_slot_box[i], LV_OBJ_FLAG_HIDDEN);
-        ui_apply_card_layout(i, rank++, active_count, has_stat);
 
         bool skin_changed = (s_anim[i].skin != snap[i].skin) ||
                             (s_anim[i].state == HERDR_STATE_EMPTY);
@@ -449,11 +465,18 @@ static void ui_apply_updates(void)
         if (skin_changed) {
             s_anim[i].frame_idx = 0;
             s_anim[i].accum_ms = 0;
+            s_anim[i].angle_x10 = 0;
+            s_anim[i].is_logo = pet_assets_is_logo(snap[i].skin);
             const lv_img_dsc_t *f0 = pet_assets_get_frame(snap[i].skin, 0);
             if (f0) {
                 lv_img_set_src(s_slot_img[i], f0);
+                lv_obj_set_size(s_slot_img[i], f0->header.w, f0->header.h);
+                lv_img_set_pivot(s_slot_img[i], f0->header.w / 2, f0->header.h / 2);
             }
+            lv_img_set_angle(s_slot_img[i], 0);
         }
+
+        ui_apply_card_layout(i, rank++, active_count, has_stat);
 
         lv_color_t col = state_color(snap[i].state);
         lv_obj_set_style_bg_color(s_slot_dot[i], col, LV_PART_MAIN);
@@ -464,10 +487,20 @@ static void ui_apply_updates(void)
             uint32_t tps_int = (snap[i].tps_x10 + 5U) / 10U;
             snprintf(tbuf, sizeof(tbuf), "%lut/s", (unsigned long)tps_int);
             lv_label_set_text(s_slot_stat[i], tbuf);
+            lv_obj_set_style_text_color(s_slot_stat[i], skin_tps_color(snap[i].skin), LV_PART_MAIN);
+            if (snap[i].skin == PET_SKIN_GLM) {
+                lv_obj_set_style_bg_opa(s_slot_stat[i], LV_OPA_COVER, LV_PART_MAIN);
+                lv_obj_set_style_pad_hor(s_slot_stat[i], 3, LV_PART_MAIN);
+            } else {
+                lv_obj_set_style_bg_opa(s_slot_stat[i], LV_OPA_TRANSP, LV_PART_MAIN);
+                lv_obj_set_style_pad_hor(s_slot_stat[i], 0, LV_PART_MAIN);
+            }
         } else {
             lv_label_set_text(s_slot_stat[i], state_label(snap[i].state));
+            lv_obj_set_style_text_color(s_slot_stat[i], col, LV_PART_MAIN);
+            lv_obj_set_style_bg_opa(s_slot_stat[i], LV_OPA_TRANSP, LV_PART_MAIN);
+            lv_obj_set_style_pad_hor(s_slot_stat[i], 0, LV_PART_MAIN);
         }
-        lv_obj_set_style_text_color(s_slot_stat[i], col, LV_PART_MAIN);
     }
 
     s_last_active_count = active_count;
@@ -490,6 +523,39 @@ static void ui_step_animations(void)
         if (s_anim[i].state == HERDR_STATE_EMPTY) {
             continue;
         }
+        if (s_anim[i].is_logo) {
+            uint16_t step_interval = pet_assets_base_delay_ms(s_anim[i].skin);
+            if (step_interval < 20U) step_interval = 20U;
+            s_anim[i].accum_ms += dt_ms;
+            if (s_anim[i].accum_ms < step_interval) {
+                continue;
+            }
+            uint32_t step_ms = s_anim[i].accum_ms;
+            s_anim[i].accum_ms = 0U;
+
+            if (s_anim[i].state == HERDR_STATE_WORKING || s_anim[i].state == HERDR_STATE_BLOCKED) {
+                float mult = calc_speed_mult(s_anim[i].state, s_anim[i].tps_x10);
+                /* 90 deg/s base (900 in 0.1-deg units): ~31 deg/s blocked, ~45..405 deg/s working */
+                int32_t delta_x10 = (int32_t)(900.0f * mult * (float)step_ms / 1000.0f);
+                if (delta_x10 < 1) delta_x10 = 1;
+                s_anim[i].angle_x10 = (s_anim[i].angle_x10 + delta_x10) % 3600;
+                lv_img_set_angle(s_slot_img[i], (int16_t)s_anim[i].angle_x10);
+            } else if (s_anim[i].angle_x10 != 0) {
+                /* IDLE / DONE: smoothly return upright to 0 deg along the shortest arc */
+                int32_t step_x10 = (int32_t)(3600U * step_ms / 1000U);
+                if (step_x10 < 10) step_x10 = 10;
+                if (s_anim[i].angle_x10 <= 1800) {
+                    s_anim[i].angle_x10 -= step_x10;
+                    if (s_anim[i].angle_x10 < 0) s_anim[i].angle_x10 = 0;
+                } else {
+                    s_anim[i].angle_x10 += step_x10;
+                    if (s_anim[i].angle_x10 >= 3600) s_anim[i].angle_x10 = 0;
+                }
+                lv_img_set_angle(s_slot_img[i], (int16_t)s_anim[i].angle_x10);
+            }
+            continue;
+        }
+
         uint16_t count = pet_assets_frame_count(s_anim[i].skin);
         if (count <= 1U) {
             continue;

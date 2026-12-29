@@ -70,6 +70,14 @@ _SKIN_PATTERNS = [
     ("glm", re.compile(r"\bglm\b|glm[-_0-9]|chatglm|zhipu", re.IGNORECASE)),
     ("gpt", re.compile(r"\bgpt\b|gpt[-_0-9]|\bo[134]\b", re.IGNORECASE)),
     ("gemini", re.compile(r"gemini|neon|helium|carbon|hydrogen", re.IGNORECASE)),
+    ("claude", re.compile(r"claude|sonnet|opus|haiku", re.IGNORECASE)),
+    ("qwen", re.compile(r"\bqwen\b|qwen[-_0-9]|\bqwq\b|qwq[-_0-9]", re.IGNORECASE)),
+    ("kimi", re.compile(r"\bkimi\b|kimi[-_0-9]|moonshot", re.IGNORECASE)),
+    ("minimax", re.compile(r"minimax|\babab[-_0-9]", re.IGNORECASE)),
+    ("grok", re.compile(r"\bgrok\b|grok[-_0-9]", re.IGNORECASE)),
+    ("doubao", re.compile(r"doubao", re.IGNORECASE)),
+    ("mistral", re.compile(r"mistral|mixtral|codestral|devstral|pixtral", re.IGNORECASE)),
+    ("llama", re.compile(r"\bllama\b|llama[-_0-9]", re.IGNORECASE)),
 ]
 MAGPIE_USAGE_PATH = os.path.expanduser("~/.config/magpie/usage.jsonl")
 MAGPIE_INIT_TAIL_BYTES = 65536
@@ -876,14 +884,14 @@ def _detect_skin(
     screen_tail: str,
     agy_skin: str = "",
     magpie_skin: str = "",
-) -> str:
+) -> str | None:
     # Priority: 1) explicit --model/-m CLI arg, 2) agy transcript model,
-    # 3) screen footer model text, 4) Magpie req/model, 5) default.
+    # 3) screen footer model text, 4) Magpie req/model. Unmatched -> None (ignored).
     for text in (_extract_cli_model_arg(term), agy_skin, screen_tail, magpie_skin):
         matched = _match_skin_text(text) if text else None
         if matched:
             return matched
-    return DEFAULT_SKIN
+    return None
 
 
 def _extract_tps_x10(screen_tail: str) -> int:
@@ -946,9 +954,6 @@ def _build_slots(
     if magpie is not None:
         magpie.poll()
 
-    top = candidates[:MAX_SLOTS]
-    ws_counts = Counter(c["ws"] for c in candidates if c["ws"])
-    blocked_addrs = {c["addr"] for c in candidates if c["state"] == "blocked" and c["addr"]}
     now = time.monotonic()
 
     live_addrs = {c["addr"] for c in candidates if c["addr"]}
@@ -956,14 +961,16 @@ def _build_slots(
         if addr not in live_addrs:
             meta_cache.pop(addr, None)
 
-    slots: list[Slot] = []
-    has_working = False
-    for c in top:
+    has_working = any(c["state"] == "working" for c in candidates)
+    matched: list[tuple[dict, str, int]] = []
+    blocked_addrs: set[str] = set()
+
+    for c in candidates:
+        if len(matched) >= MAX_SLOTS and c["state"] != "blocked":
+            break
+
         addr = c["addr"]
         is_working = c["state"] == "working"
-        if is_working:
-            has_working = True
-
         cached = meta_cache.get(addr)
         need_read = (
             cached is None
@@ -975,9 +982,9 @@ def _build_slots(
             tail = _read_screen_tail(addr)
             agy_skin, agy_tps = agy_reader.lookup(c["term"], is_working) if agy_reader else ("", 0)
             mag_skin, mag_tps = magpie.lookup(c["term"], tail, is_working) if magpie else ("", 0)
-            skin = _detect_skin(c["term"], tail, agy_skin=agy_skin, magpie_skin=mag_skin)
-            if skin == DEFAULT_SKIN and cached is not None and not tail and not agy_skin and not mag_skin:
-                skin = cached[0]
+            detected = _detect_skin(c["term"], tail, agy_skin=agy_skin, magpie_skin=mag_skin)
+            # Retain sticky skin if a transient read missed the model string.
+            skin = detected if detected else (cached[0] if cached is not None else "")
             screen_tps = _extract_tps_x10(tail) if is_working else 0
             if not is_working:
                 tps_x10 = 0
@@ -996,26 +1003,38 @@ def _build_slots(
             else:
                 tps_x10 = cached[1]
                 updated = False
-                if tps_x10 == 0:
+                if tps_x10 == 0 or not skin:
                     if agy_reader is not None:
                         agy_skin, agy_tps = agy_reader.lookup(c["term"], is_working)
-                        if agy_tps > 0:
+                        if tps_x10 == 0 and agy_tps > 0:
                             tps_x10 = agy_tps
                             updated = True
-                        if skin == DEFAULT_SKIN and agy_skin:
+                        if not skin and agy_skin:
                             skin = agy_skin
                             updated = True
-                    if magpie is not None and tps_x10 == 0:
+                    if magpie is not None and (tps_x10 == 0 or not skin):
                         mag_skin, mag_tps = magpie.lookup(c["term"], "", is_working)
-                        if mag_tps > 0:
+                        if tps_x10 == 0 and mag_tps > 0:
                             tps_x10 = mag_tps
                             updated = True
-                        if skin == DEFAULT_SKIN and mag_skin:
+                        if not skin and mag_skin:
                             skin = mag_skin
                             updated = True
                 if updated:
                     meta_cache[addr] = (skin, tps_x10, cached[2], True)
 
+        # Ignore agents whose model does not match any configured pet GIF or spinning logo.
+        if not skin:
+            continue
+
+        if c["state"] == "blocked" and addr:
+            blocked_addrs.add(addr)
+        if len(matched) < MAX_SLOTS:
+            matched.append((c, skin, tps_x10))
+
+    ws_counts = Counter(c["ws"] for c, _, _ in matched if c["ws"])
+    slots: list[Slot] = []
+    for c, skin, tps_x10 in matched:
         ws = c["ws"]
         tab = c["tab"]
         if ws:
@@ -1023,8 +1042,8 @@ def _build_slots(
         elif c["agent"]:
             raw_name = c["agent"]
         else:
-            raw_name = addr or "agent"
-        fallback = c["agent"] or addr or "agent"
+            raw_name = c["addr"] or "agent"
+        fallback = c["agent"] or c["addr"] or "agent"
         slots.append((c["state"], _sanitize_name(raw_name, fallback), skin, tps_x10))
 
     while len(slots) < MAX_SLOTS:
