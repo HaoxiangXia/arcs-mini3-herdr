@@ -94,14 +94,26 @@ static int cmd_recovery(int argc, char **argv)
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN) | SHELL_CMD_DISABLE_RETURN,
                  recovery, cmd_recovery, enter recovery mode for USB flashing);
 
+static bool parse_herdr_value(const char *arg, long limit, uint32_t *out)
+{
+    char *endp = NULL;
+    errno = 0;
+    long val = strtol(arg, &endp, 10);
+    if (endp == arg || *endp != '\0' || errno == ERANGE) return false;
+    if (val < 0) val = 0;
+    if (val > limit) val = limit;
+    *out = (uint32_t)val;
+    return true;
+}
+
 /* Usage:
  *   herdr clear
- *   herdr set <idx:0..3> <working|idle|blocked|done|empty> <name> [skin:gemini|deepseek|gpt|glm] [tps_x10]
+ *   herdr set <idx:0..3> <working|idle|blocked|done|empty> <name> [skin] [tps_x10] [elapsed_s]
  */
 static int cmd_herdr(int argc, char **argv)
 {
     if (argc < 2) {
-        sh_printf("Usage: herdr clear | herdr set <0..3> <working|idle|blocked|done|empty> <name> [skin] [tps_x10]\r\n");
+        sh_printf("Usage: herdr clear | herdr set <0..3> <working|idle|blocked|done|empty> <name> [skin] [tps_x10] [elapsed_s]\r\n");
         return -1;
     }
 
@@ -123,19 +135,17 @@ static int cmd_herdr(int argc, char **argv)
         herdr_state_t st = ui_herdr_parse_state(argv[3]);
         const char *name = argv[4];
         pet_skin_t skin = (argc >= 6) ? pet_assets_parse_skin(argv[5]) : PET_SKIN_GEMINI;
-        long tps_val = 0;
-        if (argc >= 7) {
-            endp = NULL;
-            errno = 0;
-            tps_val = strtol(argv[6], &endp, 10);
-            if (argv[6][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE) {
-                sh_printf("ERR: bad tps\r\n");
-                return -1;
-            }
-            if (tps_val < 0) tps_val = 0;
-            if (tps_val > 60000) tps_val = 60000;
+        uint32_t tps_val = 0;
+        uint32_t elapsed_s = 0;
+        if (argc >= 7 && !parse_herdr_value(argv[6], 60000, &tps_val)) {
+            sh_printf("ERR: bad tps\r\n");
+            return -1;
         }
-        ui_herdr_set_agent((int)idx, st, name, skin, (uint16_t)tps_val);
+        if (argc >= 8 && !parse_herdr_value(argv[7], HERDR_MAX_ELAPSED_S, &elapsed_s)) {
+            sh_printf("ERR: bad elapsed_s\r\n");
+            return -1;
+        }
+        ui_herdr_set_agent((int)idx, st, name, skin, (uint16_t)tps_val, elapsed_s);
         sh_printf("OK\r\n");
         return 0;
     }

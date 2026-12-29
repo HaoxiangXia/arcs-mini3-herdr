@@ -17,10 +17,25 @@
 #include "ui_herdr.h"
 #include "usb_device.h"
 
+/* The board builds only Montserrat 14. Include LVGL's generated 12px font locally
+ * for narrow cards when it isn't already enabled by the SDK configuration. */
+#if !LV_FONT_MONTSERRAT_12
+#undef LV_FONT_MONTSERRAT_12
+#define LV_FONT_MONTSERRAT_12 1
+#include "src/font/lv_font_montserrat_12.c"
+#endif
+
+typedef struct {
+    uint32_t elapsed_base_s;
+    uint32_t elapsed_base_ms;
+    uint32_t zero_since_ms;
+} herdr_timer_t;
+
 typedef struct {
     herdr_state_t state;
     pet_skin_t skin;
     uint16_t tps_x10;
+    herdr_timer_t timer;
     char name[16];
 } herdr_agent_t;
 
@@ -32,6 +47,9 @@ typedef struct {
     uint32_t accum_ms;
     int32_t angle_x10;
     bool is_logo;
+    herdr_timer_t timer;
+    uint32_t shown_elapsed_s;
+    bool warned;
 } slot_anim_t;
 
 static bool s_inited = false;
@@ -64,6 +82,7 @@ static lv_obj_t *s_slot_box[HERDR_MAX_AGENTS];
 static lv_obj_t *s_slot_img[HERDR_MAX_AGENTS];
 static lv_obj_t *s_slot_dot[HERDR_MAX_AGENTS];
 static lv_obj_t *s_slot_name[HERDR_MAX_AGENTS];
+static lv_obj_t *s_slot_tps[HERDR_MAX_AGENTS];
 static lv_obj_t *s_slot_stat[HERDR_MAX_AGENTS];
 
 static const lv_coord_t s_slot_x[HERDR_MAX_AGENTS] = { 0, 121, 0, 121 };
@@ -91,9 +110,15 @@ static lv_color_t skin_tps_color(pet_skin_t skin)
     }
 }
 
-static const char *state_label(herdr_state_t st)
+static uint32_t ui_now_ms(void)
 {
-    return (st == HERDR_STATE_BLOCKED) ? "WAIT" : "";
+    return (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+}
+
+static uint32_t ui_elapsed_s(const herdr_timer_t *timer, uint32_t now_ms)
+{
+    uint32_t elapsed = timer->elapsed_base_s + (uint32_t)(now_ms - timer->elapsed_base_ms) / 1000U;
+    return elapsed > HERDR_MAX_ELAPSED_S ? HERDR_MAX_ELAPSED_S : elapsed;
 }
 
 static float fast_sqrtf(float x)
@@ -167,19 +192,35 @@ void ui_herdr_set_sysmon(uint8_t cpu_pct, uint8_t mem_pct)
     if (s_ui_lock) xSemaphoreGive(s_ui_lock);
 }
 
-void ui_herdr_set_agent(int idx, herdr_state_t state, const char *name, pet_skin_t skin, uint16_t tps_x10)
+void ui_herdr_set_agent(int idx, herdr_state_t state, const char *name, pet_skin_t skin,
+                        uint16_t tps_x10, uint32_t elapsed_s)
 {
     if (idx < 0 || idx >= HERDR_MAX_AGENTS) return;
     if ((uint32_t)skin >= PET_SKIN_COUNT) skin = PET_SKIN_GEMINI;
+    if (elapsed_s > HERDR_MAX_ELAPSED_S) elapsed_s = HERDR_MAX_ELAPSED_S;
     if (s_ui_lock) xSemaphoreTake(s_ui_lock, portMAX_DELAY);
-    s_agents[idx].state = state;
-    s_agents[idx].skin = skin;
-    s_agents[idx].tps_x10 = tps_x10;
+    herdr_agent_t *agent = &s_agents[idx];
+    uint32_t now_ms = ui_now_ms();
+    if (state == HERDR_STATE_WORKING && tps_x10 == 0U) {
+        /* A different run can take a working slot without passing through EMPTY.
+         * Use the host's elapsed time on first sync or a jump beyond its 3s tolerance. */
+        uint32_t expected = ui_elapsed_s(&agent->timer, now_ms);
+        if (agent->state != HERDR_STATE_WORKING || elapsed_s > expected + 3U || expected > elapsed_s + 3U) {
+            agent->timer.zero_since_ms = now_ms - elapsed_s * 1000U;
+        } else if (agent->tps_x10 != 0U) {
+            agent->timer.zero_since_ms = now_ms;
+        }
+    }
+    agent->timer.elapsed_base_s = elapsed_s;
+    agent->timer.elapsed_base_ms = now_ms;
+    agent->state = state;
+    agent->skin = skin;
+    agent->tps_x10 = tps_x10;
     if (name) {
-        strncpy(s_agents[idx].name, name, sizeof(s_agents[idx].name) - 1);
-        s_agents[idx].name[sizeof(s_agents[idx].name) - 1] = '\0';
+        strncpy(agent->name, name, sizeof(agent->name) - 1);
+        agent->name[sizeof(agent->name) - 1] = '\0';
     } else {
-        s_agents[idx].name[0] = '\0';
+        agent->name[0] = '\0';
     }
     s_dirty = true;
     if (s_ui_lock) xSemaphoreGive(s_ui_lock);
@@ -296,17 +337,23 @@ static void ui_build_screen(void)
         lv_obj_align(name, LV_ALIGN_TOP_LEFT, 15, 2);
         lv_obj_set_style_text_color(name, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
 
+        lv_obj_t *tps = lv_label_create(cell);
+        lv_label_set_text(tps, "");
+        lv_obj_align(tps, LV_ALIGN_BOTTOM_LEFT, 6, -2);
+        lv_obj_set_style_radius(tps, 3, LV_PART_MAIN);
+        lv_obj_set_style_bg_color(tps, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(tps, LV_OPA_TRANSP, LV_PART_MAIN);
+
         lv_obj_t *stat = lv_label_create(cell);
+        lv_label_set_text(stat, "");
         lv_obj_align(stat, LV_ALIGN_BOTTOM_RIGHT, -6, -2);
-        lv_obj_set_style_text_color(stat, lv_color_hex(0x94A3B8), LV_PART_MAIN);
-        lv_obj_set_style_radius(stat, 3, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(stat, lv_color_hex(0xE2E8F0), LV_PART_MAIN);
         lv_obj_set_style_bg_opa(stat, LV_OPA_TRANSP, LV_PART_MAIN);
 
         s_slot_box[i] = cell;
         s_slot_img[i] = img;
         s_slot_dot[i] = dot;
         s_slot_name[i] = name;
+        s_slot_tps[i] = tps;
         s_slot_stat[i] = stat;
     }
 
@@ -340,9 +387,8 @@ static void ui_apply_dividers(int active_count)
     }
 }
 
-static void ui_apply_card_layout(int slot_idx, int rank, int active_count, bool has_stat)
+static void ui_apply_card_layout(int slot_idx, int rank, int active_count)
 {
-    (void)has_stat;
     lv_obj_t *cell = s_slot_box[slot_idx];
     lv_obj_t *img = s_slot_img[slot_idx];
     lv_obj_t *name = s_slot_name[slot_idx];
@@ -382,6 +428,60 @@ static void ui_apply_card_layout(int slot_idx, int rank, int active_count, bool 
         lv_obj_align(img, LV_ALIGN_CENTER, 0, 2);
         lv_obj_set_width(name, 98);
     }
+}
+
+static void ui_apply_tps(int i, const herdr_agent_t *agent)
+{
+    lv_obj_t *tps = s_slot_tps[i];
+    uint16_t value = agent->state == HERDR_STATE_EMPTY ? 0U : agent->tps_x10;
+    bool pill = value != 0U && agent->skin == PET_SKIN_GLM;
+    char buf[12];
+    const char *text = value ? "<1t/s" : "";
+    if (value >= 5U) {
+        snprintf(buf, sizeof(buf), "%ut/s", (unsigned)((value + 5U) / 10U));
+        text = buf;
+    }
+    if (strcmp(lv_label_get_text(tps), text) != 0) lv_label_set_text(tps, text);
+    lv_obj_set_style_text_color(tps, skin_tps_color(agent->skin), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(tps, pill ? LV_OPA_COVER : LV_OPA_TRANSP, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(tps, pill ? 3 : 0, LV_PART_MAIN);
+
+    /* Montserrat 12 fits even the widest GLM pill (47 + 6) and timer (53) in 119 - 12 px. */
+    bool narrow = lv_obj_get_style_width(s_slot_box[i], LV_PART_MAIN) == 119;
+    const lv_font_t *font = narrow && agent->state == HERDR_STATE_WORKING
+                          ? &lv_font_montserrat_12 : LV_FONT_DEFAULT;
+    if (lv_obj_get_style_text_font(tps, LV_PART_MAIN) != font) {
+        lv_obj_set_style_text_font(tps, font, LV_PART_MAIN);
+        lv_obj_set_style_text_font(s_slot_stat[i], font, LV_PART_MAIN);
+    }
+}
+
+static void ui_update_timer(int i, uint32_t now_ms)
+{
+    slot_anim_t *slot = &s_anim[i];
+    const herdr_timer_t *timer = &slot->timer;
+    uint32_t elapsed = ui_elapsed_s(timer, now_ms);
+    bool warn = slot->tps_x10 == 0U && elapsed >= 60U &&
+                (uint32_t)(now_ms - timer->zero_since_ms) >= 60000U;
+    if (slot->shown_elapsed_s == UINT32_MAX || slot->warned != warn) {
+        lv_obj_set_style_text_color(s_slot_stat[i],
+            warn ? lv_color_hex(0xFBBF24) : state_color(HERDR_STATE_WORKING), LV_PART_MAIN);
+        slot->warned = warn;
+    }
+
+    /* In the hours format only the minutes are visible. */
+    if (elapsed >= 3600U) elapsed -= elapsed % 60U;
+    if (slot->shown_elapsed_s == elapsed) return;
+    slot->shown_elapsed_s = elapsed;
+    char buf[12];
+    if (elapsed < 60U) {
+        snprintf(buf, sizeof(buf), "%us", (unsigned)elapsed);
+    } else if (elapsed < 3600U) {
+        snprintf(buf, sizeof(buf), "%um%02us", (unsigned)(elapsed / 60U), (unsigned)(elapsed % 60U));
+    } else {
+        snprintf(buf, sizeof(buf), "%uh%02um", (unsigned)(elapsed / 3600U), (unsigned)(elapsed / 60U % 60U));
+    }
+    lv_label_set_text(s_slot_stat[i], buf);
 }
 
 static void ui_apply_updates(void)
@@ -448,13 +548,23 @@ static void ui_apply_updates(void)
 
     int rank = 0;
     for (int i = 0; i < HERDR_MAX_AGENTS; i++) {
+        if (s_anim[i].state != snap[i].state) {
+            if (snap[i].state == HERDR_STATE_WORKING) {
+                s_anim[i].shown_elapsed_s = UINT32_MAX;
+            } else if (snap[i].state == HERDR_STATE_BLOCKED) {
+                lv_label_set_text(s_slot_stat[i], "WAIT");
+                lv_obj_set_style_text_color(s_slot_stat[i], state_color(snap[i].state), LV_PART_MAIN);
+            } else if (s_anim[i].state == HERDR_STATE_WORKING || s_anim[i].state == HERDR_STATE_BLOCKED) {
+                lv_label_set_text(s_slot_stat[i], "");
+            }
+        }
         if (snap[i].state == HERDR_STATE_EMPTY) {
+            if (s_anim[i].state != HERDR_STATE_EMPTY) ui_apply_tps(i, &snap[i]);
             s_anim[i].state = HERDR_STATE_EMPTY;
             lv_obj_add_flag(s_slot_box[i], LV_OBJ_FLAG_HIDDEN);
             continue;
         }
 
-        bool has_stat = (snap[i].tps_x10 > 0U) || (snap[i].state == HERDR_STATE_BLOCKED);
         lv_obj_clear_flag(s_slot_box[i], LV_OBJ_FLAG_HIDDEN);
 
         bool skin_changed = (s_anim[i].skin != snap[i].skin) ||
@@ -462,6 +572,7 @@ static void ui_apply_updates(void)
         s_anim[i].state = snap[i].state;
         s_anim[i].skin = snap[i].skin;
         s_anim[i].tps_x10 = snap[i].tps_x10;
+        s_anim[i].timer = snap[i].timer;
         if (skin_changed) {
             s_anim[i].frame_idx = 0;
             s_anim[i].accum_ms = 0;
@@ -476,31 +587,13 @@ static void ui_apply_updates(void)
             lv_img_set_angle(s_slot_img[i], 0);
         }
 
-        ui_apply_card_layout(i, rank++, active_count, has_stat);
+        ui_apply_card_layout(i, rank++, active_count);
 
         lv_color_t col = state_color(snap[i].state);
         lv_obj_set_style_bg_color(s_slot_dot[i], col, LV_PART_MAIN);
         lv_label_set_text(s_slot_name[i], snap[i].name[0] ? snap[i].name : "agent");
 
-        if (snap[i].tps_x10 > 0U) {
-            char tbuf[16];
-            uint32_t tps_int = (snap[i].tps_x10 + 5U) / 10U;
-            snprintf(tbuf, sizeof(tbuf), "%lut/s", (unsigned long)tps_int);
-            lv_label_set_text(s_slot_stat[i], tbuf);
-            lv_obj_set_style_text_color(s_slot_stat[i], skin_tps_color(snap[i].skin), LV_PART_MAIN);
-            if (snap[i].skin == PET_SKIN_GLM) {
-                lv_obj_set_style_bg_opa(s_slot_stat[i], LV_OPA_COVER, LV_PART_MAIN);
-                lv_obj_set_style_pad_hor(s_slot_stat[i], 3, LV_PART_MAIN);
-            } else {
-                lv_obj_set_style_bg_opa(s_slot_stat[i], LV_OPA_TRANSP, LV_PART_MAIN);
-                lv_obj_set_style_pad_hor(s_slot_stat[i], 0, LV_PART_MAIN);
-            }
-        } else {
-            lv_label_set_text(s_slot_stat[i], state_label(snap[i].state));
-            lv_obj_set_style_text_color(s_slot_stat[i], col, LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(s_slot_stat[i], LV_OPA_TRANSP, LV_PART_MAIN);
-            lv_obj_set_style_pad_hor(s_slot_stat[i], 0, LV_PART_MAIN);
-        }
+        ui_apply_tps(i, &snap[i]);
     }
 
     s_last_active_count = active_count;
@@ -511,9 +604,8 @@ static void ui_apply_updates(void)
     }
 }
 
-static void ui_step_animations(void)
+static void ui_step_animations(uint32_t now_ms)
 {
-    uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     uint32_t dt_ms = (s_last_tick_ms == 0U) ? 20U : (now_ms - s_last_tick_ms);
     s_last_tick_ms = now_ms;
     if (dt_ms == 0U) dt_ms = 1U;
@@ -690,6 +782,10 @@ void ui_herdr_tick(void)
 {
     s_diag.ticks++;
     ui_apply_updates();
-    ui_step_animations();
+    uint32_t now_ms = ui_now_ms();
+    for (int i = 0; i < HERDR_MAX_AGENTS; i++) {
+        if (s_anim[i].state == HERDR_STATE_WORKING) ui_update_timer(i, now_ms);
+    }
+    ui_step_animations(now_ms);
     lv_task_handler();
 }

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 import wave
 
 DEFAULT_SERIAL = "6d7b101a1630c7a5"
@@ -27,10 +28,10 @@ DEFAULT_ADB_PORT = 5037
 MAX_SLOTS = 4
 MAX_NAME_LEN = 10
 DEFAULT_SKIN = "gemini"
-EMPTY_SLOT = ("empty", "-", DEFAULT_SKIN, 0)
 RECONNECT_DELAY_S = 2.0
 TPS_POLL_INTERVAL_S = 2.0
 TPS_HYSTERESIS_X10 = 30  # >= 3.0 tok/s change
+ELAPSED_TOLERANCE_S = 3.0
 SYSMON_POLL_INTERVAL_S = 2.0
 SYSMON_CPU_HYSTERESIS = 2  # >= 2% change
 SYSMON_MEM_HYSTERESIS = 1  # >= 1% change
@@ -109,7 +110,23 @@ _SESSION_FILE_RE = re.compile(
 )
 _FRAC_SEC_RE = re.compile(r"\.(\d+)")
 
-Slot = tuple[str, str, str, int]  # (state, name, skin, tps_x10)
+
+class Slot(NamedTuple):
+    state: str
+    name: str
+    skin: str
+    tps_x10: int
+    addr: str
+    working_since: float | None
+
+    @property
+    def elapsed_s(self) -> int:
+        if self.state != "working" or self.working_since is None:
+            return 0
+        return max(0, int(time.monotonic() - self.working_since))
+
+
+EMPTY_SLOT = Slot("empty", "-", DEFAULT_SKIN, 0, "", None)
 
 
 def _parse_magpie_ts(raw: object) -> float | None:
@@ -947,6 +964,7 @@ def _select_candidates(terminals: list[dict], include_shells: bool) -> list[dict
 def _build_slots(
     candidates: list[dict],
     meta_cache: dict[str, tuple[str, int, float, bool]],
+    working_since: dict[str, float],
     agy_reader: AgyLocalTranscriptReader | None = None,
     magpie: MagpieUsageTailer | None = None,
     refresh_working: bool = False,
@@ -961,7 +979,13 @@ def _build_slots(
         if addr not in live_addrs:
             meta_cache.pop(addr, None)
 
-    has_working = any(c["state"] == "working" for c in candidates)
+    # Track all working terminals, including those temporarily outside the four visible slots.
+    working_addrs = {c["addr"] for c in candidates if c["state"] == "working"}
+    for addr in working_since.keys() - working_addrs:
+        del working_since[addr]
+    for addr in working_addrs:
+        working_since.setdefault(addr, now)
+
     matched: list[tuple[dict, str, int]] = []
     blocked_addrs: set[str] = set()
 
@@ -1044,18 +1068,24 @@ def _build_slots(
         else:
             raw_name = c["addr"] or "agent"
         fallback = c["agent"] or c["addr"] or "agent"
-        slots.append((c["state"], _sanitize_name(raw_name, fallback), skin, tps_x10))
+        addr = c["addr"]
+        name = _sanitize_name(raw_name, fallback)
+        slots.append(Slot(c["state"], name, skin, tps_x10, addr, working_since.get(addr)))
 
     while len(slots) < MAX_SLOTS:
         slots.append(EMPTY_SLOT)
 
-    return slots, blocked_addrs, has_working
+    return slots, blocked_addrs, bool(working_addrs)
 
 
 def _slot_changed(prev: Slot, cur: Slot) -> bool:
-    if prev[0] != cur[0] or prev[1] != cur[1] or prev[2] != cur[2]:
+    if prev.addr != cur.addr or prev.state != cur.state or prev.name != cur.name or prev.skin != cur.skin:
         return True
-    prev_tps, cur_tps = prev[3], cur[3]
+    # At a common instant the elapsed-time difference equals the difference in start times.
+    if prev.working_since is not None and cur.working_since is not None:
+        if abs(cur.working_since - prev.working_since) > ELAPSED_TOLERANCE_S:
+            return True
+    prev_tps, cur_tps = prev.tps_x10, cur.tps_x10
     if (prev_tps == 0) != (cur_tps == 0):
         return True
     return abs(prev_tps - cur_tps) >= TPS_HYSTERESIS_X10
@@ -1200,22 +1230,22 @@ def _sync_slots(
     ):
         return last_pushed
 
-    all_empty = all(st == "empty" for st, _, _, _ in desired)
+    all_empty = all(slot.state == "empty" for slot in desired)
     if all_empty:
         if not _run_adb_shell(adb, serial, "herdr clear", dry_run):
             return None
         return list(desired)
 
-    updated = list(last_pushed) if last_pushed is not None else [None] * MAX_SLOTS  # type: ignore[list-item]
-    for i, (state, name, skin, tps_x10) in enumerate(desired):
-        if last_pushed is not None and not _slot_changed(last_pushed[i], desired[i]):
+    updated = list(last_pushed) if last_pushed is not None else list(desired)
+    for i, slot in enumerate(desired):
+        if last_pushed is not None and not _slot_changed(last_pushed[i], slot):
             continue
-        cmd = f"herdr set {i} {state} {name} {skin} {tps_x10}"
+        cmd = f"herdr set {i} {slot.state} {slot.name} {slot.skin} {slot.tps_x10} {slot.elapsed_s}"
         if not _run_adb_shell(adb, serial, cmd, dry_run):
             return None
-        updated[i] = desired[i]
+        updated[i] = slot
 
-    return updated  # type: ignore[return-value]
+    return updated
 
 
 def _sync_sysmon(
@@ -1536,6 +1566,7 @@ def _run_once(args: argparse.Namespace, adb: AdbClient) -> int:
         desired, _, _ = _build_slots(
             candidates,
             meta_cache,
+            working_since={},
             agy_reader=agy_reader,
             magpie=magpie,
             refresh_working=True,
@@ -1598,6 +1629,7 @@ def main(argv: list[str] | None = None) -> int:
 
     terminals: dict[str, dict] = {}
     meta_cache: dict[str, tuple[str, int, float, bool]] = {}
+    working_since: dict[str, float] = {}
     agy_reader = AgyLocalTranscriptReader()
     magpie = MagpieUsageTailer()
     stats = SystemStatsReader()
@@ -1667,6 +1699,7 @@ def main(argv: list[str] | None = None) -> int:
                 desired, blocked_addrs, has_working = _build_slots(
                     candidates,
                     meta_cache,
+                    working_since=working_since,
                     agy_reader=agy_reader,
                     magpie=magpie,
                     refresh_working=refresh_working,
