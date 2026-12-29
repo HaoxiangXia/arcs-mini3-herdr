@@ -50,7 +50,7 @@ VID/PID：`0x0483:0x0ADB`（High-Speed，独立项目级 `firmware/usb/usb_confi
 
 - **硬件采集（`firmware/audio/audio_hw.c`）**：
   - `lisa_audio_record` 的回调参数 `event->record_samples` 是左右双声道**总 `int16_t` 采样点数**（`512 = 256×2`），因此提取左声道帧数固定为 `frames = event->record_samples / 2U`（256 帧/回调）。
-  - 麦克风默认模拟增益 `22 dB`、数字增益 `0 dB`（可通过 `micgain` 在线调节），并在 `usb_mic_task` 内置带 ~120 Hz 高通侧链的平滑近讲噪声门（默认开启：`-32 / -38 dB`、`hold = 280 ms`，可通过 `micgate` 在线调节，零宿主机 CPU 开销）。
+  - 麦克风默认模拟增益 `22 dB`、数字增益 `0 dB`（可通过 `micgain` 在线调节），并在 `usb_mic_task` 内置**自适应近讲噪声门**（~120 Hz 高通侧链 + 非对称底噪跟踪 + `20 ms` Look-ahead 预读缓冲 + `450 ms` Hold + `-28 dB` 柔衰减，默认 `margin=11 dB`、`min_open=-46 dB`，可通过 `micgate` 在线调节，零宿主机 CPU 开销）。
   - 扬声器对齐原厂功放标定：`analog_gain = -2 dB`；宿主 UAC1 传入有符号 `volume_db`（限幅 `[-60, 0]`），在 `usb_spk_task` 中预留 `-10 dB` 数字余量后下发给 DAC。
 - **环形缓冲与线程/ISR 同步（`firmware/usb/usb_audio.c`）**：
   - `s_mic_rb` 与 `s_spk_rb` 各 `32 KB`（PSRAM），`rb_write()` / `rb_read()` 强制偶字节对齐（`& ~1U`），防止写满截断引发 16-bit PCM 字节错位。

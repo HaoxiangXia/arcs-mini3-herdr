@@ -31,6 +31,6 @@ bool usb_audio_is_mic_active(void);
 bool usb_audio_is_spk_active(void);
 void usb_audio_get_stats(uint32_t *spk_rx_pkts, uint32_t *spk_writes, int *spk_vol_db, bool *spk_muted,
                          uint32_t *mic_tx_pkts, uint32_t *mic_drops);
-void usb_audio_set_mic_gate(bool enabled, int open_db, int close_db, uint16_t hold_ms);
-void usb_audio_get_mic_gate(bool *enabled, int *open_db, int *close_db, uint16_t *hold_ms,
-                            bool *is_open, uint32_t *last_rms);
+void usb_audio_set_mic_gate(bool enabled, int margin_db, uint16_t hold_ms, int min_open_db);
+void usb_audio_get_mic_gate(bool *enabled, int *margin_db, uint16_t *hold_ms, int *min_open_db,
+                            bool *is_open, uint32_t *last_rms, uint32_t *floor_rms, uint32_t *open_rms);

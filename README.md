@@ -8,7 +8,7 @@
 - **240×240 Herdr AI娘动图副屏（ST7789P3 + LVGL 8）**：顶栏左侧实时显示宿主机 **`CPU xx% MEM xx%`**（按负载自动变色），右侧保留 `SPK` / `MIC` 指示；主区域无边框深色画布 + `1px` 细线分割（1 槽放大居中、2 槽 `|`、3 槽 T 形、4 槽 `+`），仅显示 `working` / `blocked` 最多 4 个 Agent，按模型名匹配 4 套 12 帧 AI娘 GIF 皮肤（Gemini / DeepSeek / GPT / GLM）并随实时 TPS 变速播放。
 - **USB 复合设备（ADB + UAC1）**：保留无密码 ADB Shell 与在线一键刷机/诊断能力；电源键支持 **长按 3 秒松手软关机**、**长按 10 秒进 Recovery**。
 - **事件驱动长连接宿主机桥接**：纯 Python 3 标准库实现，订阅 `hc events --json` 并直连 ADB Server `127.0.0.1:5037` TCP 协议；空闲稳态零 `fork/exec` 子进程拉起（仅 1 个 `hc events` 常驻子进程，每 2 秒零子进程直读 `/proc` 刷新顶栏 CPU/内存），有 `working` 槽时每 2 秒刷新三路 TPS（终端 `tok/s` → 本地 `agy` `transcript.jsonl` → Magpie `usage.jsonl`），常驻内存约 13 MB。
-- **独立固件**：编译后 **1.14 MB**（`1,198,624 B / 4 MB` CP Flash 占比 `28.58%`，其中 4 套 12 帧 RGB565 AI娘帧资源占 `.rodata` `759,552 B` ≈ 742 KB）。
+- **独立固件**：编译后 **1.14 MB**（`1,199,240 B / 4 MB` CP Flash 占比 `28.59%`，其中 4 套 12 帧 RGB565 AI娘帧资源占 `.rodata` `759,552 B` ≈ 742 KB）。
 
 ## 目录结构
 
@@ -93,21 +93,21 @@ python3 host/herdr_bridge.py --once --no-beep   # 单次直推屏幕，不播提
 | `sysmon` | `sysmon 28 61` | 更新顶栏左上角宿主机 CPU 与内存占用百分比（`0..100`） |
 | `vol` | `vol -6` | 设置扬声器数字增益（`-60..0` dB） |
 | `micgain` | `micgain 22 0` | 在线调整麦克风模拟增益（`-12..36` dB，默认 `22`）与数字增益（`-60..24` dB） |
-| `micgate` | `micgate -32 -38 280` | 查看/开关/调整固件端近讲噪声门（`open_db` / `close_db` / `hold_ms`，默认开启） |
+| `micgate` | `micgate 11 450 -46` | 查看/开关/调整自适应近讲噪声门（`margin_db` / `hold_ms` / `min_open_db`，含 20 ms 预读与 -28 dB 柔衰减） |
 | `bl` | `bl 80` | 设置屏幕背光亮度（`0..100`%） |
 | `recovery` | `recovery` | 软复位进入 `BOOT-*` USB 刷机模式 |
 
 ### 麦克风调参注意事项
 
-默认配置针对 **0.3 m 近讲、1~5 m 背景人声**场景调优：`micgain 22 0`（模拟增益 `22 dB` / 数字增益 `0 dB`）+ `micgate -32 -38 280`（默认开启，内置 ~120 Hz 高通侧链）。
+默认配置针对 **0.3 m 近讲、1~5 m 背景人声**场景调优：`micgain 22 0`（模拟增益 `22 dB` / 数字增益 `0 dB`）+ **自适应近讲噪声门** `micgate 11 450 -46`（默认开启：~120 Hz 高通侧链 + 非对称底噪跟踪 + **20 ms Look-ahead 预读**防吞首字 + **450 ms Hold** 防句内断字 + **-28 dB 柔衰减**）。
 
-- **在线修改不持久化**：通过 `adb shell` 调整的 `micgain` / `micgate` 仅在当前运行期（RAM）生效，断电或重启后会恢复固件默认值。确定最佳参数后，请同步修改 `firmware/audio/audio_hw.c`（`rec_cfg.gain_l.analog_gain`）与 `firmware/usb/usb_audio.c`（`s_gate_open_db` / `s_gate_close_db` / `s_gate_hold_ms`）并重新编译刷写。
+- **在线修改不持久化**：通过 `adb shell` 调整的 `micgain` / `micgate` 仅在当前运行期（RAM）生效，断电或重启后会恢复固件默认值。确定最佳参数后，请同步修改 `firmware/audio/audio_hw.c`（`rec_cfg.gain_l.analog_gain`）与 `firmware/usb/usb_audio.c`（`s_gate_margin_db` / `s_gate_hold_ms` / `s_gate_min_open_db`）并重新编译刷写。
 - **`micgain` 增益范围与建议**：模拟增益范围 `-12..36 dB`，过高（如 `≥ 30 dB`）会显著放大 1~5 m 远处人声与环境底噪；数字增益建议保持 `0 dB`（调成正值会同步放大底噪并增加近讲削波风险）。
-- **`micgate` 门限与保持时间**：建议 `close_db` 比 `open_db` 低 `4~6 dB` 留出迟滞，防止在门限边缘反复开关；`hold_ms` 建议 `200~350 ms`，避免切掉字尾和词间停顿。注意侧链高通滤波仅用于能量检测，不影响正常语音音色。
-- **实时观察与速调**：录音期间执行 `ADB_LIBUSB=0 adb shell "micgate"` 可查看实时开关状态（`state=OPEN/CLOSED`）与当前帧 `rms`：
-  - 轻声说话容易吃字/卡断：`ADB_LIBUSB=0 adb shell "micgate -36 -42 320"`（放宽门限与保持时间）
-  - 1 m 处旁人较大声仍会开门：`ADB_LIBUSB=0 adb shell "micgain 18 0"` 并 `ADB_LIBUSB=0 adb shell "micgate -28 -34 250"`
-  - 排查原始拾音效果时可临时关闭：`ADB_LIBUSB=0 adb shell "micgate off"`（测完用 `micgate on` 恢复）
+- **`micgate` 自适应原理与参数建议**：固件会慢速跟踪环境底噪 `floor`，按 `floor + margin_db` 动态生成开门阈值（夹紧在 `[min_open_db, -24 dB]`），关门阈值自动留出 `5 dB` 迟滞；安静轻声时自动放低门限，吵闹环境自动抬高门限，说话开门期间冻结底噪更新。
+- **实时观察与速调**：录音期间执行 `ADB_LIBUSB=0 adb shell "micgate"` 可查看 `state=OPEN/CLOSED`、`rms`、`floor`（估计底噪）与 `open`（当前动态开门线）：
+  - 轻声说话仍偏紧 / 句内断字：`ADB_LIBUSB=0 adb shell "micgate 8 550 -50"`（降低信噪比裕量、拉长保持时间）
+  - 吵闹环境远处旁人偶尔开门：`ADB_LIBUSB=0 adb shell "micgate 14 400 -42"`（提高信噪比裕量，必要时再 `micgain 18 0`）
+  - 排查原始拾音效果时可临时关闭：`ADB_LIBUSB=0 adb shell "micgate off"`（旁路零延迟，测完用 `micgate on` 恢复）
 
 ## 文档导航
 

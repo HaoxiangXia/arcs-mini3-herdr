@@ -264,68 +264,72 @@ SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN) |
 static int cmd_micgate(int argc, char **argv)
 {
     bool enabled = true;
-    int open_db = -32;
-    int close_db = -38;
-    uint16_t hold_ms = 280U;
+    int margin_db = 11;
+    uint16_t hold_ms = 450U;
+    int min_open_db = -46;
     bool is_open = false;
     uint32_t last_rms = 0U;
-    usb_audio_get_mic_gate(&enabled, &open_db, &close_db, &hold_ms, &is_open, &last_rms);
+    uint32_t floor_rms = 0U;
+    uint32_t open_rms = 0U;
+    usb_audio_get_mic_gate(&enabled, &margin_db, &hold_ms, &min_open_db,
+                           &is_open, &last_rms, &floor_rms, &open_rms);
 
     if (argc < 2) {
-        sh_printf("micgate en=%d open=%d dB close=%d dB hold=%u ms state=%s rms=%lu\r\n",
-                  enabled ? 1 : 0, open_db, close_db, (unsigned)hold_ms,
-                  is_open ? "OPEN" : "CLOSED", (unsigned long)last_rms);
+        sh_printf("micgate en=%d margin=%d dB hold=%u ms min=%d dB state=%s rms=%lu floor=%lu open=%lu\r\n",
+                  enabled ? 1 : 0, margin_db, (unsigned)hold_ms, min_open_db,
+                  is_open ? "OPEN" : "CLOSED",
+                  (unsigned long)last_rms, (unsigned long)floor_rms, (unsigned long)open_rms);
         return 0;
     }
 
     if (strcmp(argv[1], "on") == 0) {
-        usb_audio_set_mic_gate(true, open_db, close_db, hold_ms);
-        sh_printf("micgate=ON open=%d close=%d hold=%u\r\n", open_db, close_db, (unsigned)hold_ms);
+        usb_audio_set_mic_gate(true, margin_db, hold_ms, min_open_db);
+        sh_printf("micgate=ON margin=%d hold=%u min=%d\r\n", margin_db, (unsigned)hold_ms, min_open_db);
         return 0;
     }
     if (strcmp(argv[1], "off") == 0) {
-        usb_audio_set_mic_gate(false, open_db, close_db, hold_ms);
+        usb_audio_set_mic_gate(false, margin_db, hold_ms, min_open_db);
         sh_printf("micgate=OFF\r\n");
         return 0;
     }
 
-    if (argc >= 3) {
-        char *endp = NULL;
-        errno = 0;
-        long odb = strtol(argv[1], &endp, 10);
-        if (argv[1][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE || odb < -60 || odb > -5) {
-            sh_printf("ERR: bad open_db (-60..-5)\r\n");
-            return -1;
-        }
-        endp = NULL;
-        errno = 0;
-        long cdb = strtol(argv[2], &endp, 10);
-        if (argv[2][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE || cdb < -60 || cdb > -5) {
-            sh_printf("ERR: bad close_db (-60..-5)\r\n");
-            return -1;
-        }
-        long hms = hold_ms;
-        if (argc >= 4) {
-            endp = NULL;
-            errno = 0;
-            hms = strtol(argv[3], &endp, 10);
-            if (argv[3][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE || hms < 50 || hms > 1000) {
-                sh_printf("ERR: bad hold_ms (50..1000)\r\n");
-                return -1;
-            }
-        }
-        if (cdb > odb) cdb = odb;
-        usb_audio_set_mic_gate(true, (int)odb, (int)cdb, (uint16_t)hms);
-        sh_printf("micgate=ON open=%ld close=%ld hold=%ld\r\n", odb, cdb, hms);
-        return 0;
+    char *endp = NULL;
+    errno = 0;
+    long mdb = strtol(argv[1], &endp, 10);
+    if (argv[1][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE || mdb < 4 || mdb > 24) {
+        sh_printf("Usage: micgate [on|off] | micgate <margin_db:4..24> [hold_ms:50..1000] [min_open_db:-55..-20]\r\n");
+        return -1;
     }
 
-    sh_printf("Usage: micgate [on|off] | micgate <open_db:-60..-5> <close_db:-60..-5> [hold_ms:50..1000]\r\n");
-    return -1;
+    long hms = hold_ms;
+    if (argc >= 3) {
+        endp = NULL;
+        errno = 0;
+        hms = strtol(argv[2], &endp, 10);
+        if (argv[2][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE || hms < 50 || hms > 1000) {
+            sh_printf("ERR: bad hold_ms (50..1000)\r\n");
+            return -1;
+        }
+    }
+
+    long mindb = min_open_db;
+    if (argc >= 4) {
+        endp = NULL;
+        errno = 0;
+        mindb = strtol(argv[3], &endp, 10);
+        if (argv[3][0] == '\0' || !endp || *endp != '\0' || errno == ERANGE || mindb < -55 || mindb > -20) {
+            sh_printf("ERR: bad min_open_db (-55..-20)\r\n");
+            return -1;
+        }
+    }
+
+    usb_audio_set_mic_gate(true, (int)mdb, (uint16_t)hms, (int)mindb);
+    sh_printf("micgate=ON margin=%ld hold=%ld min=%ld\r\n", mdb, hms, mindb);
+    return 0;
 }
 
 SHELL_EXPORT_CMD(SHELL_CMD_PERMISSION(0) | SHELL_CMD_TYPE(SHELL_TYPE_CMD_MAIN) | SHELL_CMD_DISABLE_RETURN,
-                 micgate, cmd_micgate, configure firmware near-field mic noise gate);
+                 micgate, cmd_micgate, configure adaptive near-field mic noise gate);
 
 static int cmd_diag(int argc, char **argv)
 {

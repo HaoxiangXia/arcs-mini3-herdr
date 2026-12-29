@@ -59,19 +59,37 @@ static volatile uint32_t s_mic_tx_pkts = 0;
 static volatile uint32_t s_mic_drops = 0;
 static uint32_t s_sample_rate = USB_AUDIO_SAMPLE_RATE;
 
-/* Mic near-field noise gate state (processed in usb_mic_task, 1 ms frames @ 48 kHz) */
+/* Mic adaptive near-field noise gate + 20 ms look-ahead (1 ms frames @ 48 kHz) */
+#define MIC_LOOKAHEAD_MS    20U
+#define MIC_LA_SAMPLES      ((USB_AUDIO_SAMPLE_RATE / 1000U) * MIC_LOOKAHEAD_MS) /* 960 samples = 1920 B */
+#define MIC_GATE_FLOOR_Q15  1305  /* ~ -28 dB soft attenuation floor */
+#define MIC_NOISE_MIN_DB    (-56)
+#define MIC_NOISE_MAX_DB    (-34)
+#define MIC_OPEN_MAX_DB     (-24)
+
 static volatile bool s_gate_enabled = true;
-static volatile int s_gate_open_db = -32;
-static volatile int s_gate_close_db = -38;
-static volatile uint16_t s_gate_hold_ms = 280U;
-static volatile uint32_t s_gate_open_sq = 677485U;
-static volatile uint32_t s_gate_close_sq = 170174U;
+static volatile int s_gate_margin_db = 11;
+static volatile uint16_t s_gate_hold_ms = 450U;
+static volatile int s_gate_min_open_db = -46;
+static volatile uint32_t s_gate_open_mult_q8 = 3223U;  /* +11 dB power ratio */
+static volatile uint32_t s_gate_close_mult_q8 = 1019U; /* +6 dB power ratio */
+static volatile uint32_t s_gate_min_open_sq = 26975U;  /* -46 dBFS */
+static volatile uint32_t s_gate_min_close_sq = 8530U;  /* -51 dBFS */
+static volatile uint32_t s_gate_max_open_sq = 4274627U;/* -24 dBFS */
+static volatile uint32_t s_noise_min_sq = 2697U;       /* -56 dBFS */
+static volatile uint32_t s_noise_max_sq = 427463U;     /* -34 dBFS */
+
 static volatile bool s_gate_open = false;
 static volatile uint32_t s_mic_last_rms = 0U;
+static volatile uint32_t s_noise_floor_sq = 10737U;    /* -50 dBFS init */
+static volatile uint32_t s_gate_last_open_rms = 0U;
+
 static uint16_t s_gate_hold_left = 0U;
 static int32_t s_gate_hp_prev_x = 0;
 static int32_t s_gate_hp_prev_y = 0;
-static int32_t s_gate_gain_q15 = 0;
+static int32_t s_gate_gain_q15 = MIC_GATE_FLOOR_Q15;
+static int16_t s_gate_la_buf[MIC_LA_SAMPLES];
+static uint32_t s_gate_la_pos = 0U;
 
 static uint32_t db_to_mean_sq(int db)
 {
@@ -86,6 +104,17 @@ static uint32_t db_to_mean_sq(int db)
     return (uint32_t)(p + 0.5f);
 }
 
+static uint32_t db_to_power_mult_q8(int db)
+{
+    if (db < 0) db = 0;
+    if (db > 30) db = 30;
+    float m = 256.0f;
+    for (int i = 0; i < db; i++) {
+        m *= 1.2589254f; /* 10^(1/10) */
+    }
+    return (uint32_t)(m + 0.5f);
+}
+
 static uint32_t isqrt_u32(uint32_t n)
 {
     if (n == 0U) return 0U;
@@ -98,14 +127,36 @@ static uint32_t isqrt_u32(uint32_t n)
     return x;
 }
 
+static void mic_gate_update_constants(void)
+{
+    int margin = s_gate_margin_db;
+    int close_margin = margin - 5;
+    if (close_margin < 2) close_margin = 2;
+    int min_open = s_gate_min_open_db;
+    int min_close = min_open - 5;
+    if (min_close < -60) min_close = -60;
+
+    s_gate_open_mult_q8 = db_to_power_mult_q8(margin);
+    s_gate_close_mult_q8 = db_to_power_mult_q8(close_margin);
+    s_gate_min_open_sq = db_to_mean_sq(min_open);
+    s_gate_min_close_sq = db_to_mean_sq(min_close);
+    s_gate_max_open_sq = db_to_mean_sq(MIC_OPEN_MAX_DB);
+    s_noise_min_sq = db_to_mean_sq(MIC_NOISE_MIN_DB);
+    s_noise_max_sq = db_to_mean_sq(MIC_NOISE_MAX_DB);
+}
+
 static void mic_gate_reset(void)
 {
     s_gate_open = false;
     s_gate_hold_left = 0U;
     s_gate_hp_prev_x = 0;
     s_gate_hp_prev_y = 0;
-    s_gate_gain_q15 = 0;
+    s_gate_gain_q15 = MIC_GATE_FLOOR_Q15;
     s_mic_last_rms = 0U;
+    s_noise_floor_sq = db_to_mean_sq(-50);
+    s_gate_last_open_rms = isqrt_u32(s_gate_min_open_sq);
+    memset(s_gate_la_buf, 0, sizeof(s_gate_la_buf));
+    s_gate_la_pos = 0U;
 }
 
 static void mic_gate_process(int16_t *pcm, uint32_t samples)
@@ -127,16 +178,41 @@ static void mic_gate_process(int16_t *pcm, uint32_t samples)
     uint32_t mean_sq = (uint32_t)(sum_sq / samples);
     s_mic_last_rms = isqrt_u32(mean_sq);
 
+    uint32_t floor_sq = s_noise_floor_sq;
+    uint64_t dyn_open64 = ((uint64_t)floor_sq * (uint64_t)s_gate_open_mult_q8) >> 8;
+    if (dyn_open64 < s_gate_min_open_sq) dyn_open64 = s_gate_min_open_sq;
+    if (dyn_open64 > s_gate_max_open_sq) dyn_open64 = s_gate_max_open_sq;
+    uint32_t dyn_open_sq = (uint32_t)dyn_open64;
+
+    uint64_t dyn_close64 = ((uint64_t)floor_sq * (uint64_t)s_gate_close_mult_q8) >> 8;
+    if (dyn_close64 < s_gate_min_close_sq) dyn_close64 = s_gate_min_close_sq;
+    if (dyn_close64 > dyn_open_sq) dyn_close64 = dyn_open_sq;
+    uint32_t dyn_close_sq = (uint32_t)dyn_close64;
+
+    s_gate_last_open_rms = isqrt_u32(dyn_open_sq);
+
+    /* Asymmetric noise floor tracking: fast down, slow up only when gate closed & below open threshold */
+    if (mean_sq < floor_sq) {
+        uint32_t step = (floor_sq - mean_sq + 31U) >> 5;
+        floor_sq = (step >= floor_sq) ? 0U : (floor_sq - step);
+    } else if (!s_gate_open && mean_sq < dyn_open_sq) {
+        uint32_t step = (mean_sq - floor_sq + 1023U) >> 10;
+        floor_sq += step;
+    }
+    if (floor_sq < s_noise_min_sq) floor_sq = s_noise_min_sq;
+    if (floor_sq > s_noise_max_sq) floor_sq = s_noise_max_sq;
+    s_noise_floor_sq = floor_sq;
+
     if (!s_gate_enabled) {
         s_gate_open = true;
         s_gate_gain_q15 = 32768;
         return;
     }
 
-    if (mean_sq >= s_gate_open_sq) {
+    if (mean_sq >= dyn_open_sq) {
         s_gate_open = true;
         s_gate_hold_left = s_gate_hold_ms;
-    } else if (mean_sq < s_gate_close_sq) {
+    } else if (mean_sq < dyn_close_sq) {
         if (s_gate_hold_left > 0U) {
             s_gate_hold_left--;
         } else {
@@ -146,15 +222,23 @@ static void mic_gate_process(int16_t *pcm, uint32_t samples)
         s_gate_hold_left = s_gate_hold_ms;
     }
 
+    /* 20 ms look-ahead delay line + smooth envelope to preserve initial consonants */
     for (uint32_t i = 0; i < samples; i++) {
+        int16_t delayed = s_gate_la_buf[s_gate_la_pos];
+        s_gate_la_buf[s_gate_la_pos] = pcm[i];
+        s_gate_la_pos++;
+        if (s_gate_la_pos >= MIC_LA_SAMPLES) {
+            s_gate_la_pos = 0U;
+        }
+
         if (s_gate_open) {
-            s_gate_gain_q15 += 160; /* ~4.3 ms attack @ 48 kHz */
+            s_gate_gain_q15 += 320; /* ~2.1 ms attack @ 48 kHz */
             if (s_gate_gain_q15 > 32768) s_gate_gain_q15 = 32768;
         } else {
-            s_gate_gain_q15 -= 6; /* ~114 ms release @ 48 kHz */
-            if (s_gate_gain_q15 < 0) s_gate_gain_q15 = 0;
+            s_gate_gain_q15 -= 5; /* ~136 ms release to soft floor @ 48 kHz */
+            if (s_gate_gain_q15 < MIC_GATE_FLOOR_Q15) s_gate_gain_q15 = MIC_GATE_FLOOR_Q15;
         }
-        pcm[i] = (int16_t)(((int32_t)pcm[i] * s_gate_gain_q15) >> 15);
+        pcm[i] = (int16_t)(((int32_t)delayed * s_gate_gain_q15) >> 15);
     }
 }
 
@@ -424,33 +508,33 @@ void usb_audio_get_stats(uint32_t *spk_rx_pkts, uint32_t *spk_writes, int *spk_v
     if (mic_drops) *mic_drops = s_mic_drops;
 }
 
-void usb_audio_set_mic_gate(bool enabled, int open_db, int close_db, uint16_t hold_ms)
+void usb_audio_set_mic_gate(bool enabled, int margin_db, uint16_t hold_ms, int min_open_db)
 {
-    if (open_db < -60) open_db = -60;
-    if (open_db > -5) open_db = -5;
-    if (close_db < -60) close_db = -60;
-    if (close_db > -5) close_db = -5;
-    if (close_db > open_db) close_db = open_db;
+    if (margin_db < 4) margin_db = 4;
+    if (margin_db > 24) margin_db = 24;
     if (hold_ms < 50U) hold_ms = 50U;
     if (hold_ms > 1000U) hold_ms = 1000U;
+    if (min_open_db < -55) min_open_db = -55;
+    if (min_open_db > -20) min_open_db = -20;
 
-    s_gate_open_db = open_db;
-    s_gate_close_db = close_db;
-    s_gate_open_sq = db_to_mean_sq(open_db);
-    s_gate_close_sq = db_to_mean_sq(close_db);
+    s_gate_margin_db = margin_db;
     s_gate_hold_ms = hold_ms;
+    s_gate_min_open_db = min_open_db;
+    mic_gate_update_constants();
     s_gate_enabled = enabled;
 }
 
-void usb_audio_get_mic_gate(bool *enabled, int *open_db, int *close_db, uint16_t *hold_ms,
-                            bool *is_open, uint32_t *last_rms)
+void usb_audio_get_mic_gate(bool *enabled, int *margin_db, uint16_t *hold_ms, int *min_open_db,
+                            bool *is_open, uint32_t *last_rms, uint32_t *floor_rms, uint32_t *open_rms)
 {
     if (enabled) *enabled = s_gate_enabled;
-    if (open_db) *open_db = s_gate_open_db;
-    if (close_db) *close_db = s_gate_close_db;
+    if (margin_db) *margin_db = s_gate_margin_db;
     if (hold_ms) *hold_ms = s_gate_hold_ms;
+    if (min_open_db) *min_open_db = s_gate_min_open_db;
     if (is_open) *is_open = s_gate_open;
     if (last_rms) *last_rms = s_mic_last_rms;
+    if (floor_rms) *floor_rms = isqrt_u32(s_noise_floor_sq);
+    if (open_rms) *open_rms = s_gate_last_open_rms;
 }
 
 static void usb_mic_task(void *arg)
@@ -611,8 +695,7 @@ int usb_audio_init(void)
         goto fail;
     }
 
-    s_gate_open_sq = db_to_mean_sq(s_gate_open_db);
-    s_gate_close_sq = db_to_mean_sq(s_gate_close_db);
+    mic_gate_update_constants();
     mic_gate_reset();
 
     audio_hw_set_mic_cb(on_hw_mic_data);
